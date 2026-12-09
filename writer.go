@@ -1,6 +1,7 @@
 package erofs
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -39,6 +40,7 @@ type erofsWriter struct {
 	progress     *progressCounters            // see Writer.Progress
 	done         int64                        // entries written so far, including the root
 	dataDone     int64                        // file data bytes written so far
+	tails        tailQueue                    // inline tails read in the data pass, see tailQueue
 	zeroBuf      []byte                       // blockSize-length zero buffer for padding
 	inodeBuf     [disk.SizeInodeExtended]byte // scratch buffer for writeInode
 }
@@ -97,12 +99,12 @@ func (w *erofsWriter) write(out io.Writer) error {
 		return err
 	}
 
-	// Buffer and write metadata.
-	meta := w.newMetaBuffer()
+	// Write metadata through a fixed-size buffer.
+	meta := bufio.NewWriterSize(out, metaBufferSize)
 	if err := w.writeMetadataInodes(meta); err != nil {
 		return err
 	}
-	if _, err := meta.WriteTo(out); err != nil {
+	if err := meta.Flush(); err != nil {
 		return err
 	}
 	w.progress.dataBytesWritten.Store(w.dataDone)
@@ -131,10 +133,16 @@ func (w *erofsWriter) metadataEntryDone(n int64) {
 }
 
 // hasDataBlocks reports whether writeDataBlocks writes data for e, which is
-// when flatPlainDataSize(e) > 0. It avoids flatPlainDataSize's directory size
+// when dataAreaSize(e) > 0. It avoids dataAreaSize's directory size
 // calculation, which sorts the children's names.
 func (w *erofsWriter) hasDataBlocks(e *erofsEntry) bool {
-	if e.hardLinkPrimary != nil || e.layout != disk.LayoutFlatPlain {
+	if e.hardLinkPrimary != nil {
+		return false
+	}
+	if e.layout == disk.LayoutFlatInline && e.mode&disk.StatTypeMask == disk.StatTypeReg {
+		return e.size >= uint64(w.blockSize)
+	}
+	if e.layout != disk.LayoutFlatPlain {
 		return false
 	}
 	switch e.mode & disk.StatTypeMask {
@@ -148,28 +156,8 @@ func (w *erofsWriter) hasDataBlocks(e *erofsEntry) bool {
 	return false
 }
 
-// newMetaBuffer returns a pre-sized bytes.Buffer for metadata serialization.
-func (w *erofsWriter) newMetaBuffer() *bytes.Buffer {
-	totalMetaBytes := 0
-	for _, e := range w.entries {
-		if e.hardLinkPrimary != nil {
-			continue // secondary entries share the primary's on-disk inode
-		}
-		isz := disk.SizeInodeExtended
-		if e.compact {
-			isz = disk.SizeInodeCompact
-		}
-		sz := isz + e.xattrSize + e.chunkPad + e.trailingSize
-		if sz%32 != 0 {
-			sz = (sz + 31) & ^31
-		}
-		totalMetaBytes += sz
-	}
-	// SB area + metadata padded to block boundary.
-	capacity := w.blockSize + ((totalMetaBytes + w.blockSize - 1) & ^(w.blockSize - 1))
-	buf := bytes.NewBuffer(make([]byte, 0, capacity))
-	return buf
-}
+// metaBufferSize is the size of the buffer metadata is written through.
+const metaBufferSize = 256 << 10
 
 // assignDataBlocks assigns data block addresses to flat-plain entries.
 // For metadata-first layout, data follows metadata.
@@ -199,7 +187,7 @@ func (w *erofsWriter) assignDataBlocks() {
 			if e.hardLinkPrimary != nil {
 				continue
 			}
-			if ds := w.flatPlainDataSize(e); ds > 0 {
+			if ds := w.dataAreaSize(e); ds > 0 {
 				e.dataBlkAddr = addr
 				addr += uint32((ds + w.blockSize - 1) / w.blockSize)
 			}
@@ -211,7 +199,7 @@ func (w *erofsWriter) assignDataBlocks() {
 			if e.hardLinkPrimary != nil {
 				continue // secondary entries share the primary's data blocks
 			}
-			if ds := w.flatPlainDataSize(e); ds > 0 {
+			if ds := w.dataAreaSize(e); ds > 0 {
 				e.dataBlkAddr = addr
 				addr += uint32((ds + w.blockSize - 1) / w.blockSize)
 			}
@@ -270,7 +258,7 @@ func (w *erofsWriter) writeBlock0(buf io.Writer) error {
 		if e.hardLinkPrimary != nil {
 			continue
 		}
-		if ds := w.flatPlainDataSize(e); ds > 0 {
+		if ds := w.dataAreaSize(e); ds > 0 {
 			dataBlocks += (ds + w.blockSize - 1) / w.blockSize
 		}
 	}
@@ -372,7 +360,8 @@ func (w *erofsWriter) writeMetadataInodes(buf io.Writer) error {
 		// Write trailing data
 		switch e.mode & disk.StatTypeMask {
 		case disk.StatTypeReg:
-			if e.layout == disk.LayoutChunkBased && (e.size > 0 || len(e.chunks) > 0) {
+			switch {
+			case e.layout == disk.LayoutChunkBased && (e.size > 0 || len(e.chunks) > 0):
 				// Align the chunk-index map to the chunk-index unit.
 				if e.chunkPad > 0 {
 					if _, err := buf.Write(w.zeroBuf[:e.chunkPad]); err != nil {
@@ -384,21 +373,12 @@ func (w *erofsWriter) writeMetadataInodes(buf io.Writer) error {
 					return fmt.Errorf("write chunks for %s: %w", e.path, err)
 				}
 				metaStart += e.trailingSize
-			} else if e.layout == disk.LayoutFlatInline && e.size > 0 && e.data != nil {
-				// e.data may be an unbounded reader (e.g. directData from CopyFrom);
-				// limit to e.size bytes to prevent overwriting subsequent metadata.
-				expected := int64(e.size)
-				n, err := io.CopyBuffer(onlyWriter{buf}, io.LimitReader(e.data, expected), w.copyBuf)
-				if c, ok := e.data.(io.Closer); ok {
-					_ = c.Close()
-				}
+			case e.layout == disk.LayoutFlatInline && e.size > 0 && e.data != nil:
+				n, err := w.writeInlineData(buf, e)
 				if err != nil {
 					return fmt.Errorf("write inline data for %s: %w", e.path, err)
 				}
-				if n != expected {
-					return fmt.Errorf("write inline data for %s: short read: got %d bytes, expected %d", e.path, n, expected)
-				}
-				metaStart += int(n)
+				metaStart += n
 			}
 		case disk.StatTypeDir:
 			if e.layout == disk.LayoutFlatInline {
@@ -457,7 +437,7 @@ func (w *erofsWriter) writeInode(buf io.Writer, e *erofsEntry) error {
 	case disk.StatTypeReg:
 		if e.layout == disk.LayoutChunkBased {
 			inodeData = disk.LayoutChunkFormatIndexes | uint32(w.entryChunkBits(e))
-		} else if e.layout == disk.LayoutFlatPlain && e.size > 0 {
+		} else if w.dataAreaSize(e) > 0 {
 			inodeData = e.dataBlkAddr
 		}
 	case disk.StatTypeDir, disk.StatTypeSymlink:
@@ -703,7 +683,7 @@ func (w *erofsWriter) writeDataBlocks(out io.Writer) error {
 		if e.hardLinkPrimary != nil {
 			continue // secondary hard-link entries share the primary's data blocks
 		}
-		ds := w.flatPlainDataSize(e)
+		ds := w.dataAreaSize(e)
 		if ds == 0 {
 			continue
 		}
@@ -714,6 +694,11 @@ func (w *erofsWriter) writeDataBlocks(out io.Writer) error {
 			expected := int64(ds)
 			written, err := w.copyData(out, e.data, expected)
 			if c, ok := e.data.(io.Closer); ok {
+				if err == nil && written == expected && e.layout == disk.LayoutFlatInline {
+					// Queue the rest for the inline data written with the
+					// metadata, as the source is closed below.
+					_, err = io.ReadFull(e.data, w.tails.push(regInlineSize(e.size, w.blockSize)))
+				}
 				_ = c.Close()
 			}
 			if err != nil {
@@ -784,8 +769,85 @@ func (w *erofsWriter) copyData(out io.Writer, src io.Reader, size int64) (int64,
 	return written, nil
 }
 
-// flatPlainDataSize returns the data size for a flat-plain entry, or 0.
-func (w *erofsWriter) flatPlainDataSize(e *erofsEntry) int {
+// writeInlineData writes the inline data of a flat-inline regular file
+// after its inode and returns the number of bytes written. For a file with
+// data blocks, writeDataBlocks has copied the full blocks. If it closed the
+// source, it queued the rest in w.tails; otherwise the rest is read from
+// where it stopped.
+func (w *erofsWriter) writeInlineData(buf io.Writer, e *erofsEntry) (int, error) {
+	n := regInlineSize(e.size, w.blockSize)
+	hasBlocks := w.hasDataBlocks(e)
+	if hasBlocks {
+		w.dataDone += int64(n) // counted with the entry's data blocks
+		if _, ok := e.data.(io.Closer); ok {
+			return buf.Write(w.tails.pop(n))
+		}
+	}
+	// e.data may be an unbounded reader (e.g. directData from CopyFrom);
+	// read exactly n bytes to prevent overwriting subsequent metadata. n is
+	// less than a block, so it fits in copyBuf.
+	p := w.copyBuf[:n]
+	read, err := io.ReadFull(e.data, p)
+	if c, ok := e.data.(io.Closer); ok && !hasBlocks {
+		_ = c.Close()
+	}
+	if err == io.ErrUnexpectedEOF || err == io.EOF {
+		return 0, fmt.Errorf("short read: got %d bytes, expected %d", read, n)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return buf.Write(p)
+}
+
+// tailQueue holds the inline tails of files whose source writeDataBlocks
+// closed, in entry order, until writeMetadataInodes writes them. Tails are
+// stored in 64 KiB arenas to avoid an allocation per file.
+type tailQueue struct {
+	arenas [][]byte
+	off    int // read offset in arenas[0]
+}
+
+// push returns an n-byte buffer for the next tail.
+func (q *tailQueue) push(n int) []byte {
+	if n == 0 {
+		return nil
+	}
+	last := len(q.arenas) - 1
+	if last < 0 || cap(q.arenas[last])-len(q.arenas[last]) < n {
+		q.arenas = append(q.arenas, make([]byte, 0, max(n, 64<<10)))
+		last++
+	}
+	a := q.arenas[last]
+	start := len(a)
+	q.arenas[last] = a[:start+n]
+	return q.arenas[last][start : start+n]
+}
+
+// pop returns the oldest n-byte tail. Calls to pop must match the sizes
+// and order of the calls to push.
+func (q *tailQueue) pop(n int) []byte {
+	if n == 0 {
+		return nil
+	}
+	if q.off+n > len(q.arenas[0]) {
+		// push started a new arena for this tail; drop the read one.
+		q.arenas[0] = nil
+		q.arenas = q.arenas[1:]
+		q.off = 0
+	}
+	p := q.arenas[0][q.off : q.off+n]
+	q.off += n
+	return p
+}
+
+// dataAreaSize returns the number of bytes e stores in data blocks: all of
+// its data with the flat-plain layout, the full blocks of a regular file
+// with the flat-inline layout, or 0.
+func (w *erofsWriter) dataAreaSize(e *erofsEntry) int {
+	if e.layout == disk.LayoutFlatInline && e.mode&disk.StatTypeMask == disk.StatTypeReg {
+		return int(e.size) - regInlineSize(e.size, w.blockSize)
+	}
 	if e.layout != disk.LayoutFlatPlain {
 		return 0
 	}
