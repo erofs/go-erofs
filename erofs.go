@@ -545,13 +545,15 @@ func (img *image) loadAt(addr, size int64) (*block, error) {
 	}
 
 	b := img.getBlock()
-	if n, err := img.meta.ReadAt(b.buf[:size], addr); err != nil {
+	n, err := img.meta.ReadAt(b.buf[:size], addr)
+	// If EOF is reached but some data was read, let the caller process it
+	// since it can be a valid end of the image.
+	if err != nil && (!errors.Is(err, io.EOF) || n == 0) {
 		img.putBlock(b)
 		return nil, fmt.Errorf("failed to read %d bytes at %d: %w", size, addr, err)
-	} else {
-		b.offset = 0
-		b.end = int32(n)
 	}
+	b.offset = 0
+	b.end = int32(n)
 
 	return b, nil
 }
