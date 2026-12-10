@@ -2,14 +2,18 @@ package erofs_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -343,5 +347,46 @@ func TestDataRangeSparseChunkBased(t *testing.T) {
 
 	if !foundHole {
 		t.Error("no hole entries found in fixture — buildChunkDataRanges hole path was not exercised")
+	}
+}
+
+// sharedXattrAtEnd is a one-block image of three empty files that share the
+// xattr user.demo, gzipped and base64-encoded. Built by mkfs.erofs 1.9.2:
+//
+//	for i in 1 2 3; do : > tree/f$i; setfattr -n user.demo -v same tree/f$i; done
+//	mkfs.erofs -T0 --all-root -U 00000000-0000-0000-0000-000000000000 img tree
+const sharedXattrAtEnd = "" +
+	"H4sIAAAAAAAC/2NgGAWjYBSMVPDo4dcHJxZlm7MD2TwMqgwsWNQw0tB+FkYWhpTU3PzixNxU" +
+	"rPJA/NaRicEVyv8PBMjuUYXSNgxMcLYtkK0JZdsDXa8NZTsC2bpQtjOQraenl2aYZpRmjNeF" +
+	"TAxLGhnRRBDg/3eEexQYidPPTKF+FpL0j4JRMApGwSgYBaNgFIyCUYAAAAwaCWkAEAAA"
+
+// TestSharedXattrAtImageEnd reads a shared xattr that sits less than a block
+// from the end of the image.
+func TestSharedXattrAtImageEnd(t *testing.T) {
+	zr, err := gzip.NewReader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(sharedXattrAtEnd)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsys, err := erofs.Open(bytes.NewReader(img))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"f1", "f2", "f3"} {
+		erofstest.CheckXattrs(t, fsys, name, map[string]string{"user.demo": "same"})
+	}
+
+	// An entry that claims more than the image holds still fails.
+	const valueSize = 1152 + 2 // the entry is the first in the shared area
+	img[valueSize], img[valueSize+1] = 0xff, 0xff
+	fsys, err = erofs.Open(bytes.NewReader(img))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Stat(fsys, "f1"); !errors.Is(err, erofs.ErrInvalid) {
+		t.Errorf("stat f1 with a truncated shared xattr: %v, want %v", err, erofs.ErrInvalid)
 	}
 }
