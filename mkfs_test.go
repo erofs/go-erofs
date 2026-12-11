@@ -4251,3 +4251,39 @@ func TestCopyFromImageReplaceDirWithFile(t *testing.T) {
 		t.Errorf("Stat(d) = mode %v, size %d; want a regular file of 4 bytes", fi.Mode(), fi.Size())
 	}
 }
+
+// TestCopyFromModTimeWithoutSys checks that CopyFrom takes the mtime from
+// ModTime when Sys does not hold stat data, as on Windows. A zero or
+// pre-1970 ModTime gives mtime 0.
+func TestCopyFromModTimeWithoutSys(t *testing.T) {
+	mtime := time.Unix(1700000000, 123456700)
+	src := fstest.MapFS{
+		"dir":         {Mode: fs.ModeDir | 0o755, ModTime: mtime},
+		"dir/file":    {Data: []byte("data"), Mode: 0o644, ModTime: mtime.Add(time.Second)},
+		"zero":        {Data: []byte("z"), Mode: 0o644},
+		"before-1970": {Data: []byte("b"), Mode: 0o644, ModTime: time.Unix(-10, 0)},
+	}
+	buf := &testBuffer{}
+	w := erofs.Create(buf)
+	if err := w.CopyFrom(src); err != nil {
+		t.Fatalf("CopyFrom: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	efs, err := erofs.Open(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for name, want := range map[string]time.Time{
+		"dir":         mtime,
+		"dir/file":    mtime.Add(time.Second),
+		"zero":        time.Unix(0, 0),
+		"before-1970": time.Unix(0, 0),
+	} {
+		st := erofstest.Stat(t, efs, name)
+		if got := time.Unix(int64(st.Mtime), int64(st.MtimeNs)); !got.Equal(want) {
+			t.Errorf("%s mtime = %v, want %v", name, got, want)
+		}
+	}
+}

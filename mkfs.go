@@ -591,10 +591,7 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 			// from the source — no need to open the file.
 			if fsys.copyMetadataOnly {
 				if be == nil {
-					be = entryFromSys(info)
-					if be == nil {
-						be = &builder.Entry{}
-					}
+					be = entryFromInfo(info)
 				}
 				// Generate chunks from DataRange if available.
 				if len(be.Chunks) == 0 {
@@ -635,10 +632,7 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 				return fmt.Errorf("open %s: %w", fpath, err)
 			}
 			if be == nil {
-				be = entryFromSys(info)
-				if be == nil {
-					be = &builder.Entry{}
-				}
+				be = entryFromInfo(info)
 			}
 			be.Data = f.(io.Reader)
 			return fsys.add(p, &entryFileInfo{info: info, sys: be}, hardlinks)
@@ -652,10 +646,7 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 					return fmt.Errorf("readlink %s: %w", fpath, err)
 				}
 				if be == nil {
-					be = entryFromSys(info)
-					if be == nil {
-						be = &builder.Entry{}
-					}
+					be = entryFromInfo(info)
 				}
 				be.LinkTarget = target
 				return fsys.add(p, &entryFileInfo{info: info, sys: be}, hardlinks)
@@ -665,10 +656,7 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 		// For directories, ensure nlink >= 2.
 		if info.Mode().IsDir() {
 			if be == nil {
-				be = entryFromSys(info)
-				if be == nil {
-					be = &builder.Entry{Nlink: 2}
-				}
+				be = entryFromInfo(info)
 			}
 			if be.Nlink < 2 {
 				be.Nlink = 2
@@ -1445,6 +1433,22 @@ func (de *dirEntry) Type() fs.FileMode {
 }
 func (de *dirEntry) Info() (fs.FileInfo, error) { return &writerFileInfo{entry: de.entry}, nil }
 
+// entryFromInfo returns the metadata entryFromSys extracts from info.Sys().
+// If it does not recognize Sys(), as on Windows or for an fs.FS without
+// stat data, the entry holds only info.ModTime(), or 0 for a zero or
+// pre-1970 time.
+func entryFromInfo(info fs.FileInfo) *builder.Entry {
+	if be := entryFromSys(info); be != nil {
+		return be
+	}
+	be := &builder.Entry{}
+	if t := info.ModTime(); t.Unix() >= 0 {
+		be.Mtime = uint64(t.Unix())
+		be.MtimeNs = uint32(t.Nanosecond())
+	}
+	return be
+}
+
 // add adds a single entry. Mode and Size come from info; extended metadata
 // comes from info.Sys(). Checks Sys() for *builder.Entry first, then
 // platform-specific stat types as a fallback for plain fs.FS sources.
@@ -1456,10 +1460,7 @@ func (fsys *Writer) add(p string, info fs.FileInfo, hardlinks map[hardlinkKey]*f
 	size := uint64(info.Size())
 	typ := mode & disk.StatTypeMask
 
-	be := entryFromSys(info)
-	if be == nil {
-		be = &builder.Entry{}
-	}
+	be := entryFromInfo(info)
 
 	if p == "/" {
 		ino := fsys.root.ino
