@@ -617,6 +617,17 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 			// For EROFS sources, use direct SectionReader (bypasses
 			// block-at-a-time reader for contiguous flat-plain data).
 			if srcImg, ok := src.(*image); ok {
+				// Preserve whole-file holes when DataRange reports them as a single hole.
+				if dr, ok := info.(dataRanger); ok {
+					if r := dr.DataRange(); len(r) == 1 && r[0].Offset == holeOffset && r[0].Size == info.Size() {
+						if err := fsys.add(p, &entryFileInfo{info: info, sys: be}, hardlinks); err != nil {
+							return err
+						}
+						ino := fsys.byPath[cleanPath(p)].ino
+						ino.metadataOnly, ino.contiguous = true, true
+						return nil
+					}
+				}
 				if st, ok := info.Sys().(*Stat); ok {
 					f := file{img: srcImg, nid: uint64(st.Ino)}
 					if ino, err := f.readInfo(); err == nil {

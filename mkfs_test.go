@@ -4251,3 +4251,75 @@ func TestCopyFromImageReplaceDirWithFile(t *testing.T) {
 		t.Errorf("Stat(d) = mode %v, size %d; want a regular file of 4 bytes", fi.Mode(), fi.Size())
 	}
 }
+
+// TestCopyFromKeepsHole checks that copying an EROFS image preserves a
+// whole-file hole without storing zeros.
+func TestCopyFromKeepsHole(t *testing.T) {
+	const size = 64 << 20
+	var src bytes.Buffer
+	w := erofs.Create(&src)
+	if err := w.CreateHole("/hole", size); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Setxattr("/hole", "user.k", "v"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Link("/hole", "/link"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := w.Create("/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	img, err := erofs.Open(bytes.NewReader(src.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst bytes.Buffer
+	w = erofs.Create(&dst)
+	if err := w.CopyFrom(img); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(dst.Bytes(), src.Bytes()) {
+		t.Errorf("copy (%d bytes) differs from the source (%d bytes)", dst.Len(), src.Len())
+	}
+
+	out, err := erofs.Open(bytes.NewReader(dst.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"hole", "link"} {
+		info, err := fs.Stat(out, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != size {
+			t.Errorf("%s: size %d, want %d", name, info.Size(), size)
+		}
+		ranges := info.(interface{ DataRange() []erofs.DataRange }).DataRange()
+		if len(ranges) != 1 || ranges[0].Offset != -1 || ranges[0].Size != size {
+			t.Errorf("%s: data ranges %v, want one hole of %d", name, ranges, size)
+		}
+		st := info.Sys().(*erofs.Stat)
+		if st.Xattrs["user.k"] != "v" || st.Nlink != 2 {
+			t.Errorf("%s: xattr user.k = %q, nlink %d", name, st.Xattrs["user.k"], st.Nlink)
+		}
+	}
+	if data, err := fs.ReadFile(out, "data"); err != nil || string(data) != "hello\n" {
+		t.Errorf("data: %q, %v", data, err)
+	}
+	erofstest.FsckErofsBytes(t, dst.Bytes())
+}
