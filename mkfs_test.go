@@ -195,6 +195,65 @@ func TestCreateFSDataFile(t *testing.T) {
 	erofstest.CheckFileBytes(t, efs, "big.bin", data)
 }
 
+// TestCreateFSDeviceTable verifies that the superblock's device table offset
+// leads to the data file's block count, in the image and in a metadata-only
+// copy of it.
+func TestCreateFSDeviceTable(t *testing.T) {
+	df, err := os.Create(filepath.Join(t.TempDir(), "data.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = df.Close() }()
+	var metaBuf testBuffer
+	fsys := erofs.Create(&metaBuf, erofs.WithDataFile(df))
+	f, err := fsys.Create("/file.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, 3*4096+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.Close(); err != nil {
+		t.Fatal("Close:", err)
+	}
+
+	deviceBlocks := func(t *testing.T, img []byte) uint32 {
+		t.Helper()
+		var sb disk.SuperBlock
+		if _, err := binary.Decode(img[disk.SuperBlockOffset:], binary.LittleEndian, &sb); err != nil {
+			t.Fatal(err)
+		}
+		var dev disk.DeviceSlot
+		off := int(sb.DevtSlotOff) * disk.SizeDeviceSlot
+		if _, err := binary.Decode(img[off:], binary.LittleEndian, &dev); err != nil {
+			t.Fatal(err)
+		}
+		return dev.Blocks
+	}
+	if got := deviceBlocks(t, metaBuf.Bytes()); got != 4 {
+		t.Errorf("device blocks = %d, want 4", got)
+	}
+
+	efs, err := erofs.Open(bytes.NewReader(metaBuf.Bytes()), erofs.WithExtraDevices(df))
+	if err != nil {
+		t.Fatal("Open:", err)
+	}
+	var out testBuffer
+	w := erofs.Create(&out)
+	if err := w.CopyFrom(efs, erofs.MetadataOnly()); err != nil {
+		t.Fatal("CopyFrom:", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal("Close:", err)
+	}
+	if got := deviceBlocks(t, out.Bytes()); got != 4 {
+		t.Errorf("device blocks after copy = %d, want 4", got)
+	}
+}
+
 // TestCreateFSMetadata verifies Chmod, Chown, Setxattr, SetMtime.
 func TestCreateFSMetadata(t *testing.T) {
 	var buf testBuffer
