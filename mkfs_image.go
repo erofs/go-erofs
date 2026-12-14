@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"path"
 
 	"github.com/erofs/go-erofs/internal/builder"
@@ -385,7 +386,7 @@ func (fsys *Writer) parseDirBlock(data []byte, dirSize, blockSize int, parentPat
 func (fsys *Writer) parseChunks(data []byte, chunkFmt uint16, fileSize uint64, blkBits uint8, deviceIDMask uint16) []builder.Chunk {
 	chunkBits := blkBits + uint8(chunkFmt&disk.LayoutChunkFormatBits)
 	nchunks := int((fileSize-1)>>chunkBits) + 1
-	blocksPerChunk := 1 << (chunkBits - blkBits)
+	blocksPerChunk := uint64(1) << (chunkBits - blkBits)
 
 	// Align to 8 bytes for index entries.
 	needed := nchunks * disk.SizeChunkIndex
@@ -408,14 +409,14 @@ func (fsys *Writer) parseChunks(data []byte, chunkFmt uint16, fileSize uint64, b
 			prev := &chunks[len(chunks)-1]
 			if prev.DeviceID == deviceID &&
 				prev.PhysicalBlock+uint64(prev.Count) == physBlock &&
-				int(prev.Count)+blocksPerChunk <= 65535 {
-				prev.Count += uint16(blocksPerChunk)
+				uint64(prev.Count)+blocksPerChunk <= math.MaxUint32 {
+				prev.Count += uint32(blocksPerChunk)
 				continue
 			}
 		}
 		chunks = append(chunks, builder.Chunk{
 			PhysicalBlock: physBlock,
-			Count:         uint16(blocksPerChunk),
+			Count:         uint32(blocksPerChunk),
 			DeviceID:      deviceID,
 		})
 	}
