@@ -182,7 +182,8 @@ func (fsys *Writer) copyFromImage(img *image, hardlinks map[hardlinkKey]*fsInode
 
 		trailingAddr := inodeAddr + int64(icSize) + int64(xattrSize)
 		typ := mode & disk.StatTypeMask
-		if fsys.copyMerge && cur.path != "/" {
+		switch fsys.copyMerge {
+		case mergeAUFS:
 			base := path.Base(cur.path)
 			if len(base) > len(whiteoutPrefix) && base[:len(whiteoutPrefix)] == whiteoutPrefix {
 				if base == opaqueWhiteout {
@@ -192,13 +193,17 @@ func (fsys *Writer) copyFromImage(img *image, hardlinks map[hardlinkKey]*fsInode
 				}
 				continue
 			}
+		case mergeOverlay:
 			if typ == disk.StatTypeChrdev && disk.RdevFromMode(mode, idata) == 0 {
 				fsys.remove(cur.path)
 				continue
 			}
 			if typ == disk.StatTypeDir {
-				if _, ok := xattrs["trusted.overlay.opaque"]; ok {
-					fsys.removeChildren(cur.path)
+				if value, ok := xattrs["trusted.overlay.opaque"]; ok {
+					if value == "y" {
+						fsys.removeChildren(cur.path)
+					}
+					delete(xattrs, "trusted.overlay.opaque")
 				}
 			}
 		}

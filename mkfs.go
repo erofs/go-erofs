@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math/bits"
 	"os"
 	"path"
@@ -35,9 +36,9 @@ type Writer struct {
 	devices []uint64 // per-device block counts (one per MetadataOnly source)
 
 	// Per-CopyFrom state, reset at the start of each CopyFrom call.
-	copyMetadataOnly bool   // metadata-only for current CopyFrom
-	copyMerge        bool   // merge mode: apply whiteouts
-	copyDeviceID     uint16 // device ID assigned to current MetadataOnly CopyFrom
+	copyMetadataOnly bool      // metadata-only for current CopyFrom
+	copyMerge        mergeMode // whiteout format for current CopyFrom
+	copyDeviceID     uint16    // device ID assigned to current MetadataOnly CopyFrom
 
 	dataFile *os.File // external data file (nil = spool mode)
 	dataOff  int64    // current byte offset in data file
@@ -63,6 +64,14 @@ type CreateOpt func(*createOptions)
 
 // CopyOpt configures a CopyFrom operation.
 type CopyOpt func(*Writer)
+
+type mergeMode uint8
+
+const (
+	mergeNone mergeMode = iota
+	mergeAUFS
+	mergeOverlay
+)
 
 // --- Constructor ---
 
@@ -120,18 +129,29 @@ func MetadataOnly() CopyOpt {
 	}
 }
 
-// Merge enables overlay merge semantics for the current CopyFrom.
+// Merge enables AUFS merge semantics for the current CopyFrom.
 // AUFS-style whiteout files (.wh.<name>) delete the named entry from
 // prior layers, and opaque markers (.wh..wh..opq) delete all children
-// of their parent directory. Overlayfs char devices with rdev 0 and
-// directories with trusted.overlay.opaque are treated the same way.
-// The whiteout entries themselves are not added to the image.
+// of their parent directory. The whiteout entries themselves are not
+// added to the image.
 //
 // When using Merge with a source containing AUFS whiteout files, do not
 // pre-convert them; the Writer processes raw whiteout entries directly.
 func Merge() CopyOpt {
 	return func(w *Writer) {
-		w.copyMerge = true
+		w.copyMerge = mergeAUFS
+	}
+}
+
+// MergeOverlay enables native OverlayFS merge semantics for the current CopyFrom.
+// Character devices with rdev 0 delete the named entry from prior layers.
+// Directories with trusted.overlay.opaque=y delete their prior children.
+// Whiteout devices and the opaque xattr are consumed during the merge.
+// AUFS-style names are copied as ordinary entries. If both merge options are
+// supplied, the last one selects the whiteout format.
+func MergeOverlay() CopyOpt {
+	return func(w *Writer) {
+		w.copyMerge = mergeOverlay
 	}
 }
 
@@ -382,7 +402,7 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 	}
 	// Reset per-CopyFrom state.
 	fsys.copyMetadataOnly = false
-	fsys.copyMerge = false
+	fsys.copyMerge = mergeNone
 	fsys.copyDeviceID = 0
 	for _, opt := range opts {
 		opt(fsys)
@@ -468,7 +488,8 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 		if be == nil {
 			be = entryFromSys(info)
 		}
-		if fsys.copyMerge && p != "/" {
+		switch fsys.copyMerge {
+		case mergeAUFS:
 			base := path.Base(p)
 			if len(base) > len(whiteoutPrefix) && strings.HasPrefix(base, whiteoutPrefix) {
 				if base == opaqueWhiteout {
@@ -478,13 +499,20 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 				}
 				return nil
 			}
+		case mergeOverlay:
 			if info.Mode()&(fs.ModeDevice|fs.ModeCharDevice) == fs.ModeDevice|fs.ModeCharDevice && be != nil && be.Rdev == 0 {
 				fsys.remove(p)
 				return nil
 			}
 			if info.IsDir() && be != nil {
-				if _, ok := be.Xattrs["trusted.overlay.opaque"]; ok {
-					fsys.removeChildren(p)
+				if value, ok := be.Xattrs["trusted.overlay.opaque"]; ok {
+					if value == "y" {
+						fsys.removeChildren(p)
+					}
+					entry := *be
+					entry.Xattrs = maps.Clone(be.Xattrs)
+					delete(entry.Xattrs, "trusted.overlay.opaque")
+					be = &entry
 				}
 			}
 		}
