@@ -439,6 +439,117 @@ func TestCreateFSLargeFileDataFile(t *testing.T) {
 	erofstest.CheckFileBytes(t, efs, "large.bin", data)
 }
 
+// TestCreateFSDataFileOneChunk verifies that each file in the data file gets
+// one chunk index, including b.bin, which spans more than 65535 blocks at
+// 512-byte blocks.
+func TestCreateFSDataFileOneChunk(t *testing.T) {
+	for _, bs := range []int{512, 4096} {
+		t.Run(fmt.Sprint(bs), func(t *testing.T) {
+			dir := t.TempDir()
+			dataPath := filepath.Join(dir, "data.bin")
+			df, err := os.Create(dataPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = df.Close() }()
+
+			var metaBuf testBuffer
+			fsys := erofs.Create(&metaBuf, erofs.WithBlockSize(bs), erofs.WithDataFile(df))
+			files := map[string][]byte{
+				"a.bin": bytes.Repeat([]byte("a"), 100),
+				"b.bin": make([]byte, 32<<20+3),
+				"c.bin": bytes.Repeat([]byte("c"), 5000),
+			}
+			for i := range files["b.bin"] {
+				files["b.bin"][i] = byte(i % 251)
+			}
+			for _, name := range slices.Sorted(maps.Keys(files)) {
+				f, err := fsys.Create(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.Write(files[name]); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := fsys.Close(); err != nil {
+				t.Fatal("Close:", err)
+			}
+
+			// One index per 4 KiB would take 64 KiB for b.bin alone.
+			if n := len(metaBuf.Bytes()); n > 2*4096 {
+				t.Errorf("metadata image is %d bytes, want at most %d", n, 2*4096)
+			}
+
+			metaPath := filepath.Join(dir, "meta.erofs")
+			if err := os.WriteFile(metaPath, metaBuf.Bytes(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			erofstest.FsckErofsDevice(t, metaPath, dataPath)
+
+			efs, err := erofs.Open(bytes.NewReader(metaBuf.Bytes()), erofs.WithExtraDevices(df))
+			if err != nil {
+				t.Fatal("Open:", err)
+			}
+			for name, data := range files {
+				erofstest.CheckFileBytes(t, efs, name, data)
+			}
+		})
+	}
+}
+
+// TestCopyFromImageChunkPastCap verifies that a metadata-only copy keeps both
+// chunk indexes of a file longer than the largest chunk, 2^31 blocks.
+func TestCopyFromImageChunkPastCap(t *testing.T) {
+	const bs = 4096
+	size := int64(bs)<<31 + 3*bs + 5
+	src := &dataRangerFS{
+		deviceBlocks: 1<<31 + 100,
+		file: &dataRangerFileInfo{
+			name:   "big.bin",
+			size:   size,
+			ranges: []erofs.DataRange{{Device: 0, Offset: 10 * bs, Size: size}},
+		},
+	}
+	dev := erofs.WithExtraDevices(bytes.NewReader(nil))
+
+	var first testBuffer
+	w := erofs.Create(&first)
+	if err := w.CopyFrom(src, erofs.MetadataOnly()); err != nil {
+		t.Fatal("CopyFrom:", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal("Close:", err)
+	}
+	firstFS, err := erofs.Open(bytes.NewReader(first.Bytes()), dev)
+	if err != nil {
+		t.Fatal("Open:", err)
+	}
+
+	var second testBuffer
+	w = erofs.Create(&second)
+	if err := w.CopyFrom(firstFS, erofs.MetadataOnly()); err != nil {
+		t.Fatal("CopyFrom:", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal("Close:", err)
+	}
+	secondFS, err := erofs.Open(bytes.NewReader(second.Bytes()), dev)
+	if err != nil {
+		t.Fatal("Open:", err)
+	}
+
+	want := []erofs.DataRange{{Device: 1, Offset: 10 * bs, Size: size}}
+	for name, efs := range map[string]fs.FS{"image": firstFS, "copy": secondFS} {
+		if got := statDataRange(t, efs, "big.bin"); !slices.Equal(got, want) {
+			t.Errorf("%s: data ranges = %+v, want %+v", name, got, want)
+		}
+	}
+}
+
 // TestCreateFSErrors tests error cases.
 func TestCreateFSErrors(t *testing.T) {
 	t.Run("duplicate path", func(t *testing.T) {
@@ -1853,7 +1964,7 @@ func (i *chunkedFileInfo) Sys() any {
 		Data:  bytes.NewReader(make([]byte, i.size)),
 		Chunks: []builder.Chunk{{
 			PhysicalBlock: 100,
-			Count:         uint16(nblocks),
+			Count:         uint32(nblocks),
 			DeviceID:      1,
 		}},
 	}

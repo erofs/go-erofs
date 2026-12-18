@@ -1985,7 +1985,7 @@ func (fsys *Writer) chunksFromRanges(ranges []DataRange, fileSize int64) ([]buil
 				}
 				chunks = append(chunks, builder.Chunk{
 					PhysicalBlock: builder.NullPhysicalBlock,
-					Count:         uint16(count),
+					Count:         uint32(count),
 				})
 				totalBlocks -= count
 			}
@@ -2013,7 +2013,7 @@ func (fsys *Writer) chunksFromRanges(ranges []DataRange, fileSize int64) ([]buil
 			}
 			chunks = append(chunks, builder.Chunk{
 				PhysicalBlock: startBlock,
-				Count:         uint16(count),
+				Count:         uint32(count),
 				DeviceID:      deviceID,
 			})
 			startBlock += count
@@ -2102,12 +2102,13 @@ func (f *File) closeDataFile() error {
 		}
 		f.entry.ino.chunks = append(f.entry.ino.chunks, builder.Chunk{
 			PhysicalBlock: startBlock,
-			Count:         uint16(count),
+			Count:         uint32(count),
 			DeviceID:      1,
 		})
 		startBlock += count
 		totalBlocks -= count
 	}
+	f.entry.ino.contiguous = true
 
 	return nil
 }
