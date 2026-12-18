@@ -104,23 +104,6 @@ func (fsys *Writer) copyFromImage(img *image, hardlinks map[hardlinkKey]*fsInode
 		cur := queue[0]
 		queue = queue[1:]
 
-		// Merge mode: process whiteout markers.
-		if fsys.copyMerge && cur.path != "/" {
-			base := path.Base(cur.path)
-			if len(base) > len(whiteoutPrefix) && base[:len(whiteoutPrefix)] == whiteoutPrefix {
-				if base == opaqueWhiteout {
-					fsys.removeChildren(path.Dir(cur.path))
-				} else {
-					target := path.Dir(cur.path) + "/" + base[len(whiteoutPrefix):]
-					if path.Dir(cur.path) == "/" {
-						target = "/" + base[len(whiteoutPrefix):]
-					}
-					fsys.remove(target)
-				}
-				continue
-			}
-		}
-
 		inodeAddr := metaStart + int64(cur.nid*disk.SizeInodeCompact)
 		buf := at(inodeAddr)
 		if len(buf) < disk.SizeInodeCompact {
@@ -199,6 +182,31 @@ func (fsys *Writer) copyFromImage(img *image, hardlinks map[hardlinkKey]*fsInode
 
 		trailingAddr := inodeAddr + int64(icSize) + int64(xattrSize)
 		typ := mode & disk.StatTypeMask
+		switch fsys.copyMerge {
+		case mergeAUFS:
+			base := path.Base(cur.path)
+			if len(base) > len(whiteoutPrefix) && base[:len(whiteoutPrefix)] == whiteoutPrefix {
+				if base == opaqueWhiteout {
+					fsys.removeChildren(path.Dir(cur.path))
+				} else {
+					fsys.remove(path.Join(path.Dir(cur.path), base[len(whiteoutPrefix):]))
+				}
+				continue
+			}
+		case mergeOverlay:
+			if typ == disk.StatTypeChrdev && disk.RdevFromMode(mode, idata) == 0 {
+				fsys.remove(cur.path)
+				continue
+			}
+			if typ == disk.StatTypeDir {
+				if value, ok := xattrs["trusted.overlay.opaque"]; ok {
+					if value == "y" {
+						fsys.removeChildren(cur.path)
+					}
+					delete(xattrs, "trusted.overlay.opaque")
+				}
+			}
+		}
 
 		// Build fsInode directly, bypassing builder.Entry + add() overhead.
 		ino := &fsInode{

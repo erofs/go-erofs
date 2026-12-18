@@ -64,6 +64,22 @@ w.CopyFrom(layer2, erofs.MetadataOnly(), erofs.Merge())
 w.Close()
 ```
 
+For a source containing native OverlayFS markers, use `MergeOverlay`.
+Character-device whiteouts (device 0/0) remove prior entries, and directories
+marked `trusted.overlay.opaque=y` remove prior children. The merge consumes
+whiteout devices and the opaque xattr while preserving other xattrs.
+AUFS-style `.wh.*` names are ordinary entries in this mode.
+
+```go
+w.CopyFrom(baseLayer)
+w.CopyFrom(overlayLayer, erofs.MergeOverlay())
+w.Close()
+```
+
+`Merge` and `MergeOverlay` select the source's whiteout format for one `CopyFrom`
+call. If both options are supplied, the last option selects the format.
+Both can be combined with `MetadataOnly`.
+
 ## Building an image programmatically
 
 ```go

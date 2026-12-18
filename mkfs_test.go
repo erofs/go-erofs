@@ -2053,6 +2053,333 @@ func TestMergeWhiteoutDir(t *testing.T) {
 	erofstest.CheckNotExists(t, efs, "dir/file.txt")
 }
 
+func TestMergeOverlayWhiteout(t *testing.T) {
+	base := fstest.MapFS{
+		"keep.txt":   {Data: []byte("keep"), Mode: 0o644},
+		"remove.txt": {Data: []byte("gone"), Mode: 0o644},
+	}
+	overlay := fstest.MapFS{
+		"remove.txt": {
+			Mode: fs.ModeDevice | fs.ModeCharDevice | 0o600,
+			Sys:  &builder.Entry{Rdev: 0},
+		},
+		"null": {
+			Mode: fs.ModeDevice | fs.ModeCharDevice | 0o666,
+			Sys:  &builder.Entry{Rdev: 1<<8 | 3},
+		},
+	}
+
+	var buf testBuffer
+	w := erofs.Create(&buf)
+	if err := w.CopyFrom(base); err != nil {
+		t.Fatal("CopyFrom base:", err)
+	}
+	if err := w.CopyFrom(overlay, erofs.MergeOverlay()); err != nil {
+		t.Fatal("CopyFrom overlay:", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal("Close:", err)
+	}
+
+	efs, err := erofs.Open(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal("Open:", err)
+	}
+	erofstest.CheckFile(t, efs, "keep.txt", "keep")
+	erofstest.CheckNotExists(t, efs, "remove.txt")
+	erofstest.CheckDevice(t, efs, "null", fs.ModeDevice|fs.ModeCharDevice, 1<<8|3)
+}
+
+func TestMergeOverlayOpaqueDirectory(t *testing.T) {
+	base := fstest.MapFS{
+		"dir/old.txt": {Data: []byte("old"), Mode: 0o644},
+	}
+	overlay := fstest.MapFS{
+		"dir": {
+			Mode: fs.ModeDir | 0o755,
+			Sys: &builder.Entry{Xattrs: map[string]string{
+				"trusted.overlay.opaque": "y",
+				"user.keep":              "value",
+			}},
+		},
+		"dir/new.txt": {Data: []byte("new"), Mode: 0o644},
+	}
+
+	var buf testBuffer
+	w := erofs.Create(&buf)
+	if err := w.CopyFrom(base); err != nil {
+		t.Fatal("CopyFrom base:", err)
+	}
+	if err := w.CopyFrom(overlay, erofs.MergeOverlay()); err != nil {
+		t.Fatal("CopyFrom overlay:", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal("Close:", err)
+	}
+
+	efs, err := erofs.Open(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal("Open:", err)
+	}
+	erofstest.CheckNotExists(t, efs, "dir/old.txt")
+	erofstest.CheckFile(t, efs, "dir/new.txt", "new")
+	erofstest.CheckXattrs(t, efs, "dir", map[string]string{"user.keep": "value"})
+	if value := overlay["dir"].Sys.(*builder.Entry).Xattrs["trusted.overlay.opaque"]; value != "y" {
+		t.Fatalf("source opaque xattr = %q, want y", value)
+	}
+}
+
+func TestMergeOverlayFromEROFSImage(t *testing.T) {
+	write := func(w *erofs.Writer, name, data string) {
+		t.Helper()
+		f, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var baseBuf testBuffer
+	bw := erofs.Create(&baseBuf)
+	write(bw, "/keep.txt", "keep")
+	write(bw, "/remove.txt", "gone")
+	if err := bw.Mkdir("/dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(bw, "/dir/old.txt", "old")
+	if err := bw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var overlayBuf testBuffer
+	ow := erofs.Create(&overlayBuf)
+	if err := ow.Mknod("/remove.txt", disk.StatTypeChrdev|0o600, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ow.Mkdir("/dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ow.Setxattr("/dir", "trusted.overlay.opaque", "y"); err != nil {
+		t.Fatal(err)
+	}
+	write(ow, "/dir/new.txt", "new")
+	if err := ow.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	baseFS, err := erofs.Open(bytes.NewReader(baseBuf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlayFS, err := erofs.Open(bytes.NewReader(overlayBuf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf testBuffer
+	w := erofs.Create(&buf)
+	if err := w.CopyFrom(baseFS); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.CopyFrom(overlayFS, erofs.MergeOverlay()); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	efs, err := erofs.Open(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	erofstest.CheckFile(t, efs, "keep.txt", "keep")
+	erofstest.CheckFile(t, efs, "dir/new.txt", "new")
+	erofstest.CheckNotExists(t, efs, "remove.txt")
+	erofstest.CheckNotExists(t, efs, "dir/old.txt")
+	erofstest.CheckXattrs(t, efs, "dir", nil)
+}
+
+func TestMergeWhiteoutFormats(t *testing.T) {
+	for _, source := range []string{"map", "image", "image-metadata"} {
+		for _, mode := range []struct {
+			name    string
+			options []erofs.CopyOpt
+			aufs    bool
+			overlay bool
+		}{
+			{name: "plain"},
+			{name: "aufs", options: []erofs.CopyOpt{erofs.Merge()}, aufs: true},
+			{name: "overlay", options: []erofs.CopyOpt{erofs.MergeOverlay()}, overlay: true},
+		} {
+			t.Run(source+"/"+mode.name, func(t *testing.T) {
+				base := fstest.MapFS{
+					"aufs.txt":               {Data: []byte("aufs")},
+					"aufs-opaque/old.txt":    {Data: []byte("old")},
+					"overlay.txt":            {Data: []byte("overlay")},
+					"overlay-opaque/old.txt": {Data: []byte("old")},
+					"dir/keep.txt":           {Data: []byte("keep")},
+					"keep.txt":               {Data: []byte("keep")},
+				}
+				upper := fstest.MapFS{
+					".wh.":                     {},
+					"dir/.wh.":                 {},
+					".wh.aufs.txt":             {},
+					"aufs-opaque/.wh..wh..opq": {},
+					"overlay.txt": {
+						Mode: fs.ModeDevice | fs.ModeCharDevice | 0o600,
+						Sys:  &builder.Entry{Rdev: 0},
+					},
+					"overlay-opaque": {
+						Mode: fs.ModeDir | 0o755,
+						Sys: &builder.Entry{Xattrs: map[string]string{
+							"trusted.overlay.opaque": "y",
+							"user.keep":              "value",
+						}},
+					},
+				}
+				var upperFS fs.FS = upper
+				if source != "map" {
+					var sourceBuf testBuffer
+					writer := erofs.Create(&sourceBuf)
+					if err := writer.CopyFrom(upper); err != nil {
+						t.Fatal(err)
+					}
+					if err := writer.Close(); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					upperFS, err = erofs.Open(bytes.NewReader(sourceBuf.Bytes()))
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				options := append([]erofs.CopyOpt(nil), mode.options...)
+				if source == "image-metadata" {
+					options = append(options, erofs.MetadataOnly())
+				}
+				var buf testBuffer
+				writer := erofs.Create(&buf)
+				if err := writer.CopyFrom(base); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.CopyFrom(upperFS, options...); err != nil {
+					t.Fatal(err)
+				}
+				// Copy options apply only to the selected source.
+				if err := writer.CopyFrom(fstest.MapFS{
+					".wh.keep.txt": {},
+					"later-whiteout": {
+						Mode: fs.ModeDevice | fs.ModeCharDevice | 0o600,
+						Sys:  &builder.Entry{Rdev: 0},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+				erofstest.FsckErofsBytes(t, buf.Bytes())
+				image, err := erofs.Open(bytes.NewReader(buf.Bytes()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"aufs.txt", "aufs-opaque/old.txt", ".wh.aufs.txt", "aufs-opaque/.wh..wh..opq"} {
+					_, err := fs.Stat(image, name)
+					if mode.aufs {
+						if !errors.Is(err, fs.ErrNotExist) {
+							t.Errorf("%s: got %v, want not found", name, err)
+						}
+					} else if err != nil {
+						t.Errorf("%s: %v", name, err)
+					}
+				}
+				if mode.overlay {
+					erofstest.CheckNotExists(t, image, "overlay.txt")
+					erofstest.CheckNotExists(t, image, "overlay-opaque/old.txt")
+					erofstest.CheckXattrs(t, image, "overlay-opaque", map[string]string{"user.keep": "value"})
+				} else {
+					erofstest.CheckDevice(t, image, "overlay.txt", fs.ModeDevice|fs.ModeCharDevice, 0)
+					erofstest.CheckFile(t, image, "overlay-opaque/old.txt", "old")
+					erofstest.CheckXattrs(t, image, "overlay-opaque", map[string]string{"trusted.overlay.opaque": "y", "user.keep": "value"})
+				}
+				erofstest.CheckFile(t, image, ".wh.", "")
+				erofstest.CheckFile(t, image, "dir/.wh.", "")
+				erofstest.CheckFile(t, image, "dir/keep.txt", "keep")
+				erofstest.CheckFile(t, image, "keep.txt", "keep")
+				erofstest.CheckFile(t, image, ".wh.keep.txt", "")
+				erofstest.CheckDevice(t, image, "later-whiteout", fs.ModeDevice|fs.ModeCharDevice, 0)
+			})
+		}
+	}
+}
+
+func TestMergeOverlayRootOpaque(t *testing.T) {
+	for _, source := range []string{"map", "image", "image-metadata"} {
+		for _, value := range []string{"y", "x"} {
+			t.Run(source+"/"+value, func(t *testing.T) {
+				upper := fstest.MapFS{
+					".": {
+						Mode: fs.ModeDir | 0o755,
+						Sys: &builder.Entry{Xattrs: map[string]string{
+							"trusted.overlay.opaque": value,
+							"user.keep":              "value",
+						}},
+					},
+					"new.txt": {},
+				}
+				var upperFS fs.FS = upper
+				if source != "map" {
+					var sourceBuf testBuffer
+					writer := erofs.Create(&sourceBuf)
+					if err := writer.CopyFrom(upper); err != nil {
+						t.Fatal(err)
+					}
+					if err := writer.Close(); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					upperFS, err = erofs.Open(bytes.NewReader(sourceBuf.Bytes()))
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				options := []erofs.CopyOpt{erofs.MergeOverlay()}
+				if source == "image-metadata" {
+					options = append(options, erofs.MetadataOnly())
+				}
+				var buf testBuffer
+				writer := erofs.Create(&buf)
+				if err := writer.CopyFrom(fstest.MapFS{"old.txt": {Data: []byte("old")}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.CopyFrom(upperFS, options...); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+				erofstest.FsckErofsBytes(t, buf.Bytes())
+				image, err := erofs.Open(bytes.NewReader(buf.Bytes()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if value == "y" {
+					erofstest.CheckNotExists(t, image, "old.txt")
+				} else {
+					erofstest.CheckFile(t, image, "old.txt", "old")
+				}
+				erofstest.CheckFile(t, image, "new.txt", "")
+				erofstest.CheckXattrs(t, image, ".", map[string]string{"user.keep": "value"})
+			})
+		}
+	}
+}
+
 // TestCreateFSUIDGID tests a variety of UID/GID values including boundary
 // values for compact (uint16) and extended (uint32) inodes.
 func TestCreateFSUIDGID(t *testing.T) {
