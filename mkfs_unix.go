@@ -9,6 +9,12 @@ import (
 	"github.com/erofs/go-erofs/internal/builder"
 )
 
+// widenDev widens syscall.Stat_t.Dev (uint32 on mips/mips64, uint64 on most
+// other Linux targets) to the uint64 stored in builder.Entry.
+func widenDev[T ~uint32 | ~uint64](value T) uint64 {
+	return uint64(value)
+}
+
 // entryFromSys extracts metadata from info.Sys(). Returns nil if the
 // type is not recognized, allowing the caller to use a default.
 func entryFromSys(info fs.FileInfo) *builder.Entry {
@@ -23,7 +29,7 @@ func entryFromSys(info fs.FileInfo) *builder.Entry {
 			MtimeNs: uint32(sys.Mtim.Nsec),
 			Nlink:   uint32(sys.Nlink),
 			Rdev:    uint32(sys.Rdev),
-			Dev:     sys.Dev,
+			Dev:     widenDev(sys.Dev),
 			Ino:     sys.Ino,
 		}
 	default:

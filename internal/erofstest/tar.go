@@ -79,6 +79,19 @@ func TarFromWriterTo(wt WriterToTar) io.ReadCloser {
 	return r
 }
 
+// paxXattrRecords maps xattrs to the PAX record names used by archive/tar.
+// Header.Xattrs is deprecated; PAXRecords is the supported representation.
+func paxXattrRecords(xattrs map[string]string) map[string]string {
+	if len(xattrs) == 0 {
+		return nil
+	}
+	records := make(map[string]string, len(xattrs))
+	for name, value := range xattrs {
+		records["SCHILY.xattr."+name] = value
+	}
+	return records
+}
+
 // TarContext is used to create tar records
 type TarContext struct {
 	UID int
@@ -98,9 +111,9 @@ func (tc TarContext) newHeader(mode os.FileMode, name, link string, size int64) 
 		size: size,
 		modt: tc.ModTime,
 		hdr: &tar.Header{
-			Uid:    tc.UID,
-			Gid:    tc.GID,
-			Xattrs: tc.Xattrs,
+			Uid:        tc.UID,
+			Gid:        tc.GID,
+			PAXRecords: paxXattrRecords(tc.Xattrs),
 		},
 	}
 
