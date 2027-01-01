@@ -25,6 +25,7 @@ import (
 type Writer struct {
 	out          io.Writer
 	closed       bool
+	written      bool   // Close wrote the image; inode numbers are final
 	blockSize    int    // 0 = unset, resolved to defaultBlockSize in Close
 	buildTime    uint64 // from WithBuildTime or buildTimer
 	buildTimeNs  uint32
@@ -676,7 +677,8 @@ func (fsys *Writer) CopyFrom(src fs.FS, opts ...CopyOpt) error {
 
 // --- Writer finalization ---
 
-// Close writes the EROFS image. The FS must not be used after Close.
+// Close writes the EROFS image. The FS must not be used after Close, except
+// for [Writer.Ino].
 func (fsys *Writer) Close() error {
 	if fsys.wErr != nil {
 		return fsys.wErr
@@ -733,8 +735,37 @@ func (fsys *Writer) Close() error {
 	ew.planLayout(root)
 	fixParentNids(root, root)
 
-	return ew.write(fsys.out)
+	if err := ew.write(fsys.out); err != nil {
+		return err
+	}
+	for _, e := range ew.entries {
+		if e.hardLinkPrimary == nil {
+			e.src.nid = e.nid
+		}
+	}
+	fsys.written = true
+	return nil
 }
+
+// Ino returns the inode number that the image gives the named path: what
+// [Stat].Ino reports when the image is read back, and st_ino when it is
+// mounted. All names of a hard-linked file have the same number. Numbers are
+// assigned by Close, so Ino fails until Close has succeeded.
+//
+// The name is cleaned the same way as for other Writer methods, and a symlink
+// is not followed.
+func (fsys *Writer) Ino(name string) (uint64, error) {
+	if !fsys.written {
+		return 0, &fs.PathError{Op: "ino", Path: name, Err: errNotWritten}
+	}
+	e, err := fsys.resolveEntry("ino", name)
+	if err != nil {
+		return 0, err
+	}
+	return e.ino.nid, nil
+}
+
+var errNotWritten = errors.New("image not written")
 
 // Stat returns file info for the named path. The name is cleaned the same
 // way as other Writer methods (leading slash, no trailing slash).
@@ -1028,6 +1059,8 @@ type fsInode struct {
 
 	dataBytes int64 // file data taken in; counted in Progress.DataBytes while names > 0
 
+	nid uint64 // on-disk inode number, set once Close has written the image
+
 	atime   uint64
 	mtime   uint64
 	size    uint64
@@ -1145,6 +1178,9 @@ type erofsEntry struct {
 	// Hard links: non-nil for secondary entries that share an fsInode with primary.
 	// The primary entry gets an on-disk inode; secondary entries borrow its NID.
 	hardLinkPrimary *erofsEntry
+
+	// src is the inode this entry was built from.
+	src *fsInode
 
 	name      string
 	path      string
@@ -1870,6 +1906,7 @@ func (fsys *Writer) fsToErofs(entry *fsEntry) *erofsEntry {
 	}
 
 	return &erofsEntry{
+		src:           ino,
 		mode:          ino.mode,
 		uid:           ino.uid,
 		gid:           ino.gid,
